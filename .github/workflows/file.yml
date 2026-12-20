@@ -20,11 +20,12 @@ on:
 jobs:
   download-and-push:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          lfs: true
+          lfs: false
 
       - name: Resolve filename and download
         id: dl
@@ -40,11 +41,24 @@ jobs:
 
           # --- 1. Probe URL ---
           HEADERS=$(mktemp)
-          FINAL_URL=$(curl -sIL -A "$UA" -D "$HEADERS" -o /dev/null \
-                        -w '%{url_effective}' "$FILE_URL" || true)
+
+          FINAL_URL=$(curl --http1.1 -sSIL \
+            --connect-timeout 30 \
+            --retry 3 \
+            --retry-all-errors \
+            --retry-delay 5 \
+            -A "$UA" \
+            -D "$HEADERS" \
+            -o /dev/null \
+            -w '%{url_effective}' \
+            "$FILE_URL") || {
+              echo "::warning::URL probe failed. Using original URL."
+              FINAL_URL=""
+            }
 
           echo "=== Final URL ==="
           echo "$FINAL_URL"
+
           echo "=== Response headers ==="
           cat "$HEADERS" || true
 
@@ -53,18 +67,21 @@ jobs:
           FILE_NAME=""
 
           if [ -n "$CD" ]; then
+            # RFC 5987 filename*
             FILE_NAME=$(printf '%s\n' "$CD" \
-              | sed -n "s/.*filename\*=\([^']*\)''\([^;]*\).*/\2/p" | head -n1)
+              | sed -n "s/.*filename\*=[^']*''\([^;]*\).*/\1/p" | head -n1)
 
             if [ -n "$FILE_NAME" ]; then
               FILE_NAME=$(printf '%b' "${FILE_NAME//%/\\x}")
             fi
 
+            # Classic filename="..."
             if [ -z "$FILE_NAME" ]; then
               FILE_NAME=$(printf '%s\n' "$CD" \
                 | sed -n 's/.*filename="\([^"]*\)".*/\1/p' | head -n1)
             fi
 
+            # Bare filename=...
             if [ -z "$FILE_NAME" ]; then
               FILE_NAME=$(printf '%s\n' "$CD" \
                 | sed -n 's/.*filename=\([^;]*\).*/\1/p' | head -n1 | tr -d '"')
@@ -94,18 +111,31 @@ jobs:
           echo "Resolved filename: $FILE_NAME"
 
           # --- 5. Download ---
-          curl -L --fail --retry 3 --retry-delay 5 \
+          echo "=== Starting download ==="
+
+          curl --http1.1 -fL \
+            --retry 5 \
+            --retry-all-errors \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 0 \
+            --show-error \
+            --verbose \
             -A "$UA" \
             -o "$FILE_NAME" \
             "$FILE_URL"
+
+          echo "=== Download completed ==="
 
           ls -lh "$FILE_NAME"
           file "$FILE_NAME"
 
           MIME_TYPE=$(file --mime-type -b "$FILE_NAME")
-          echo "mime_type=$MIME_TYPE" >> "$GITHUB_OUTPUT"
 
+          echo "mime_type=$MIME_TYPE" >> "$GITHUB_OUTPUT"
           echo "Detected MIME type: $MIME_TYPE"
+
+          rm -f "$HEADERS"
 
       - name: Extract archive (if applicable)
         id: extract
@@ -118,11 +148,13 @@ jobs:
 
           IS_ARCHIVE=false
 
+          # --- Detect archive by MIME ---
           case "$MIME_TYPE" in
             application/zip|application/x-zip-compressed|application/x-tar|application/gzip|application/x-gzip|application/x-bzip2|application/x-xz|application/x-7z-compressed|application/x-rar|application/x-compressed-tar|application/x-gtar)
               IS_ARCHIVE=true ;;
           esac
 
+          # --- Detect archive by extension ---
           if [ "$IS_ARCHIVE" = "false" ]; then
             case "${FILE_NAME,,}" in
               *.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.gz|*.bz2|*.xz|*.7z|*.rar)
@@ -137,7 +169,7 @@ jobs:
               FOLDER_NAME="$CUSTOM_FOLDER"
 
               if [[ "$FOLDER_NAME" == "." || "$FOLDER_NAME" == ".." || "$FOLDER_NAME" == */* || "$FOLDER_NAME" == *$'\n'* ]]; then
-                echo "::error::Invalid folder name."
+                echo "::error::Invalid folder name. Use a single directory name."
                 exit 1
               fi
             else
@@ -151,6 +183,7 @@ jobs:
             fi
 
             echo "Destination folder: $FOLDER_NAME"
+
             echo "folder_name=$FOLDER_NAME" >> "$GITHUB_OUTPUT"
             echo "is_archive=true" >> "$GITHUB_OUTPUT"
 
@@ -195,7 +228,9 @@ jobs:
                   7z x -o"$FOLDER_NAME" "$FILE_NAME"
                 else
                   echo "::warning::7z not available; keeping archive."
+
                   rm -rf "$FOLDER_NAME"
+
                   echo "is_archive=false" >> "$GITHUB_OUTPUT"
                   echo "folder_name=" >> "$GITHUB_OUTPUT"
                   exit 0
@@ -204,8 +239,10 @@ jobs:
 
               *)
                 if ! unzip -o "$FILE_NAME" -d "$FOLDER_NAME"; then
-                  echo "::warning::Could not extract; keeping file."
+                  echo "::warning::Could not extract; keeping archive."
+
                   rm -rf "$FOLDER_NAME"
+
                   echo "is_archive=false" >> "$GITHUB_OUTPUT"
                   echo "folder_name=" >> "$GITHUB_OUTPUT"
                   exit 0
@@ -220,8 +257,10 @@ jobs:
 
           else
             echo "Not an archive; keeping file as-is."
+
             echo "is_archive=false" >> "$GITHUB_OUTPUT"
             echo "folder_name=" >> "$GITHUB_OUTPUT"
+
             ls -lh "$FILE_NAME"
           fi
 
@@ -233,8 +272,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # GitHub's regular Git file size limit: 100 MiB
-          THRESHOLD=100M
+          # GitHub regular Git file size limit: 100 MiB
+          THRESHOLD=104857600
           HAS_LFS=false
 
           # --- Determine target ---
@@ -246,23 +285,27 @@ jobs:
 
           echo "=== Checking files for LFS ==="
 
-          # --- Find files larger than 100 MiB ---
+          # --- Check individual files ---
           if [ -d "$TARGET" ]; then
 
             while IFS= read -r -d '' file; do
-              echo "Large file: $file"
-              ls -lh "$file"
+              SIZE=$(stat -c %s "$file")
 
-              git lfs track -- "$file"
-              HAS_LFS=true
+              if [ "$SIZE" -gt "$THRESHOLD" ]; then
+                echo "Large file: $file ($SIZE bytes)"
 
-            done < <(find "$TARGET" -type f -size +"$THRESHOLD" -print0)
+                git lfs track -- "$file"
+                HAS_LFS=true
+              fi
+
+            done < <(find "$TARGET" -type f -print0)
 
           elif [ -f "$TARGET" ]; then
 
-            if [ "$(stat -c %s "$TARGET")" -gt 104857600 ]; then
-              echo "Large file: $TARGET"
-              ls -lh "$TARGET"
+            SIZE=$(stat -c %s "$TARGET")
+
+            if [ "$SIZE" -gt "$THRESHOLD" ]; then
+              echo "Large file: $TARGET ($SIZE bytes)"
 
               git lfs track -- "$TARGET"
               HAS_LFS=true
@@ -273,6 +316,7 @@ jobs:
           # --- Install LFS only when needed ---
           if [ "$HAS_LFS" = "true" ]; then
             echo "Large files found. Using Git LFS."
+
             git lfs install
             git add .gitattributes
           else
@@ -283,7 +327,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # --- Add files ---
+          # --- Stage files ---
           git add -f "$TARGET"
 
           # --- Commit and push ---

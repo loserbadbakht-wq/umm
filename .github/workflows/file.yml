@@ -38,17 +38,17 @@ jobs:
 
           UA='Mozilla/5.0'
 
-          # --- 1. Probe the URL ---
+          # --- 1. Probe URL ---
           HEADERS=$(mktemp)
           FINAL_URL=$(curl -sIL -A "$UA" -D "$HEADERS" -o /dev/null \
                         -w '%{url_effective}' "$FILE_URL" || true)
 
-          echo "=== Final URL after redirects ==="
+          echo "=== Final URL ==="
           echo "$FINAL_URL"
           echo "=== Response headers ==="
           cat "$HEADERS" || true
 
-          # --- 2. Try Content-Disposition ---
+          # --- 2. Content-Disposition ---
           CD=$(tr -d '\r' < "$HEADERS" | grep -i '^content-disposition:' | tail -n1 || true)
           FILE_NAME=""
 
@@ -71,20 +71,20 @@ jobs:
             fi
           fi
 
-          # --- 3. Fall back to final URL ---
+          # --- 3. Final URL fallback ---
           if [ -z "$FILE_NAME" ]; then
             FILE_NAME=$(printf '%s\n' "$FINAL_URL" \
               | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
           fi
 
-          # --- 4. Fall back to original URL ---
+          # --- 4. Original URL fallback ---
           if [ -z "$FILE_NAME" ]; then
             FILE_NAME=$(printf '%s\n' "$FILE_URL" \
               | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
           fi
 
           if [ -z "$FILE_NAME" ]; then
-            echo "::error::Could not determine filename from headers or URL."
+            echo "::error::Could not determine filename."
             exit 1
           fi
 
@@ -104,6 +104,7 @@ jobs:
 
           MIME_TYPE=$(file --mime-type -b "$FILE_NAME")
           echo "mime_type=$MIME_TYPE" >> "$GITHUB_OUTPUT"
+
           echo "Detected MIME type: $MIME_TYPE"
 
       - name: Extract archive (if applicable)
@@ -135,9 +136,8 @@ jobs:
             if [ -n "$CUSTOM_FOLDER" ]; then
               FOLDER_NAME="$CUSTOM_FOLDER"
 
-              # Only allow a single directory name
               if [[ "$FOLDER_NAME" == "." || "$FOLDER_NAME" == ".." || "$FOLDER_NAME" == */* || "$FOLDER_NAME" == *$'\n'* ]]; then
-                echo "::error::Invalid folder name. Use a single directory name."
+                echo "::error::Invalid folder name."
                 exit 1
               fi
             else
@@ -156,7 +156,7 @@ jobs:
 
             mkdir -p "$FOLDER_NAME"
 
-            # --- Extract ---
+            # --- Extract archive ---
             case "${FILE_NAME,,}" in
               *.zip)
                 unzip -o "$FILE_NAME" -d "$FOLDER_NAME"
@@ -225,7 +225,7 @@ jobs:
             ls -lh "$FILE_NAME"
           fi
 
-      - name: Commit and push with Git LFS
+      - name: Commit and push
         env:
           FILE_NAME: ${{ steps.dl.outputs.file_name }}
           IS_ARCHIVE: ${{ steps.extract.outputs.is_archive }}
@@ -233,23 +233,60 @@ jobs:
         run: |
           set -euo pipefail
 
-          git lfs install
+          # GitHub's regular Git file size limit: 100 MiB
+          THRESHOLD=100M
+          HAS_LFS=false
 
+          # --- Determine target ---
           if [ "$IS_ARCHIVE" = "true" ]; then
             TARGET="$FOLDER_NAME"
-            git lfs track "${TARGET}/**"
           else
             TARGET="$FILE_NAME"
-            git lfs track "$TARGET"
           fi
 
-          git add .gitattributes
+          echo "=== Checking files for LFS ==="
 
+          # --- Find files larger than 100 MiB ---
+          if [ -d "$TARGET" ]; then
+
+            while IFS= read -r -d '' file; do
+              echo "Large file: $file"
+              ls -lh "$file"
+
+              git lfs track -- "$file"
+              HAS_LFS=true
+
+            done < <(find "$TARGET" -type f -size +"$THRESHOLD" -print0)
+
+          elif [ -f "$TARGET" ]; then
+
+            if [ "$(stat -c %s "$TARGET")" -gt 104857600 ]; then
+              echo "Large file: $TARGET"
+              ls -lh "$TARGET"
+
+              git lfs track -- "$TARGET"
+              HAS_LFS=true
+            fi
+
+          fi
+
+          # --- Install LFS only when needed ---
+          if [ "$HAS_LFS" = "true" ]; then
+            echo "Large files found. Using Git LFS."
+            git lfs install
+            git add .gitattributes
+          else
+            echo "No files larger than 100 MiB. Using regular Git."
+          fi
+
+          # --- Git configuration ---
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # --- Add files ---
           git add -f "$TARGET"
 
+          # --- Commit and push ---
           if git diff --cached --quiet; then
             echo "Nothing to commit"
             exit 0

@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       file_url:
-        description: 'Direct file URL (any file; archives are auto-extracted)'
+        description: 'Direct file URL (archives are auto-extracted)'
         required: true
         type: string
       folder_name:
-        description: 'Destination folder name (leave empty to use archive filename)'
+        description: 'Destination folder name (empty = archive filename)'
         required: false
         type: string
         default: ''
@@ -34,14 +34,13 @@ jobs:
         run: |
           set -euo pipefail
 
+          UA='Mozilla/5.0'
+          HEADERS=$(mktemp)
+
           echo "=== URL ==="
           echo "$FILE_URL"
 
-          UA='Mozilla/5.0'
-
           # --- 1. Probe URL ---
-          HEADERS=$(mktemp)
-
           FINAL_URL=$(curl --http1.1 -sSIL \
             --connect-timeout 30 \
             --retry 3 \
@@ -52,7 +51,7 @@ jobs:
             -o /dev/null \
             -w '%{url_effective}' \
             "$FILE_URL") || {
-              echo "::warning::URL probe failed. Using original URL."
+              echo "::warning::URL probe failed. Using filename fallbacks."
               FINAL_URL=""
             }
 
@@ -62,39 +61,60 @@ jobs:
           echo "=== Response headers ==="
           cat "$HEADERS" || true
 
-          # --- 2. Content-Disposition ---
-          CD=$(tr -d '\r' < "$HEADERS" | grep -i '^content-disposition:' | tail -n1 || true)
-          FILE_NAME=""
+          # --- 2. Resolve filename from HTTP Content-Disposition ---
+          FILE_NAME=$(python3 - "$HEADERS" <<'PY'
+          import sys
+          from email.message import Message
 
-          if [ -n "$CD" ]; then
-            # RFC 5987 filename*
-            FILE_NAME=$(printf '%s\n' "$CD" \
-              | sed -n "s/.*filename\*=[^']*''\([^;]*\).*/\1/p" | head -n1)
+          filename = ""
 
-            if [ -n "$FILE_NAME" ]; then
-              FILE_NAME=$(printf '%b' "${FILE_NAME//%/\\x}")
-            fi
+          with open(sys.argv[1], encoding="latin-1") as f:
+              headers = f.read().replace("\r\n", "\n").splitlines()
 
-            # Classic filename="..."
-            if [ -z "$FILE_NAME" ]; then
-              FILE_NAME=$(printf '%s\n' "$CD" \
-                | sed -n 's/.*filename="\([^"]*\)".*/\1/p' | head -n1)
-            fi
+          for line in headers:
+              if line.lower().startswith("content-disposition:"):
+                  value = line.split(":", 1)[1].strip()
+                  msg = Message()
+                  msg["Content-Disposition"] = value
 
-            # Bare filename=...
-            if [ -z "$FILE_NAME" ]; then
-              FILE_NAME=$(printf '%s\n' "$CD" \
-                | sed -n 's/.*filename=\([^;]*\).*/\1/p' | head -n1 | tr -d '"')
-            fi
+                  name = msg.get_filename()
+                  if name:
+                      filename = name
+
+          print(filename)
+          PY
+          )
+
+          # --- 3. Resolve filename from signed URL parameters ---
+          if [ -z "$FILE_NAME" ]; then
+            FILE_NAME=$(python3 - "$FILE_URL" <<'PY'
+          import sys
+          from urllib.parse import urlsplit, parse_qs
+          from email.message import Message
+
+          url = urlsplit(sys.argv[1])
+          params = parse_qs(url.query)
+
+          cd = params.get("response-content-disposition", [""])[0]
+
+          msg = Message()
+          msg["Content-Disposition"] = cd
+
+          filename = msg.get_filename()
+
+          if filename:
+              print(filename)
+          PY
+            )
           fi
 
-          # --- 3. Final URL fallback ---
+          # --- 4. Final URL fallback ---
           if [ -z "$FILE_NAME" ]; then
             FILE_NAME=$(printf '%s\n' "$FINAL_URL" \
               | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
           fi
 
-          # --- 4. Original URL fallback ---
+          # --- 5. Original URL fallback ---
           if [ -z "$FILE_NAME" ]; then
             FILE_NAME=$(printf '%s\n' "$FILE_URL" \
               | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
@@ -107,10 +127,10 @@ jobs:
 
           FILE_NAME=$(basename "$FILE_NAME")
 
-          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
           echo "Resolved filename: $FILE_NAME"
+          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
 
-          # --- 5. Download ---
+          # --- 6. Download ---
           echo "=== Starting download ==="
 
           curl --http1.1 -fL \
@@ -226,34 +246,24 @@ jobs:
               *.7z)
                 if command -v 7z >/dev/null 2>&1; then
                   7z x -o"$FOLDER_NAME" "$FILE_NAME"
+                elif command -v 7zz >/dev/null 2>&1; then
+                  7zz x -o"$FOLDER_NAME" "$FILE_NAME"
                 else
-                  echo "::warning::7z not available; keeping archive."
-
-                  rm -rf "$FOLDER_NAME"
-
-                  echo "is_archive=false" >> "$GITHUB_OUTPUT"
-                  echo "folder_name=" >> "$GITHUB_OUTPUT"
-                  exit 0
+                  echo "::error::7z extraction utility is not installed."
+                  exit 1
                 fi
                 ;;
 
               *)
-                if ! unzip -o "$FILE_NAME" -d "$FOLDER_NAME"; then
-                  echo "::warning::Could not extract; keeping archive."
-
-                  rm -rf "$FOLDER_NAME"
-
-                  echo "is_archive=false" >> "$GITHUB_OUTPUT"
-                  echo "folder_name=" >> "$GITHUB_OUTPUT"
-                  exit 0
-                fi
+                echo "::error::Unsupported archive format: $FILE_NAME"
+                exit 1
                 ;;
             esac
 
             rm -f "$FILE_NAME"
 
             echo "=== Extracted contents ==="
-            ls -la "$FOLDER_NAME"
+            find "$FOLDER_NAME" -maxdepth 3 -print | head -100
 
           else
             echo "Not an archive; keeping file as-is."
@@ -293,7 +303,6 @@ jobs:
 
               if [ "$SIZE" -gt "$THRESHOLD" ]; then
                 echo "Large file: $file ($SIZE bytes)"
-
                 git lfs track -- "$file"
                 HAS_LFS=true
               fi
@@ -306,7 +315,6 @@ jobs:
 
             if [ "$SIZE" -gt "$THRESHOLD" ]; then
               echo "Large file: $TARGET ($SIZE bytes)"
-
               git lfs track -- "$TARGET"
               HAS_LFS=true
             fi
@@ -316,7 +324,6 @@ jobs:
           # --- Install LFS only when needed ---
           if [ "$HAS_LFS" = "true" ]; then
             echo "Large files found. Using Git LFS."
-
             git lfs install
             git add .gitattributes
           else

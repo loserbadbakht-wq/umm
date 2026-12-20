@@ -1,3 +1,4 @@
+
 name: Download and Push File
 
 permissions:
@@ -10,6 +11,11 @@ on:
         description: 'Direct file URL (any file; archives are auto-extracted)'
         required: true
         type: string
+      folder_name:
+        description: 'Destination folder name (leave empty to use archive filename)'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   download-and-push:
@@ -32,7 +38,7 @@ jobs:
 
           UA='Mozilla/5.0'
 
-          # --- 1. Probe the URL: follow redirects, capture final URL + headers ---
+          # --- 1. Probe the URL ---
           HEADERS=$(mktemp)
           FINAL_URL=$(curl -sIL -A "$UA" -D "$HEADERS" -o /dev/null \
                         -w '%{url_effective}' "$FILE_URL" || true)
@@ -42,39 +48,36 @@ jobs:
           echo "=== Response headers ==="
           cat "$HEADERS" || true
 
-          # --- 2. Try Content-Disposition (this is where the real name lives) ---
+          # --- 2. Try Content-Disposition ---
           CD=$(tr -d '\r' < "$HEADERS" | grep -i '^content-disposition:' | tail -n1 || true)
           FILE_NAME=""
 
           if [ -n "$CD" ]; then
-            # RFC 5987: filename*=UTF-8''encoded%20name.zip
             FILE_NAME=$(printf '%s\n' "$CD" \
               | sed -n "s/.*filename\*=\([^']*\)''\([^;]*\).*/\2/p" | head -n1)
+
             if [ -n "$FILE_NAME" ]; then
-              # URL-decode percent escapes
               FILE_NAME=$(printf '%b' "${FILE_NAME//%/\\x}")
             fi
 
-            # Classic: filename="name.zip"
             if [ -z "$FILE_NAME" ]; then
               FILE_NAME=$(printf '%s\n' "$CD" \
                 | sed -n 's/.*filename="\([^"]*\)".*/\1/p' | head -n1)
             fi
 
-            # Bare: filename=name.zip
             if [ -z "$FILE_NAME" ]; then
               FILE_NAME=$(printf '%s\n' "$CD" \
                 | sed -n 's/.*filename=\([^;]*\).*/\1/p' | head -n1 | tr -d '"')
             fi
           fi
 
-          # --- 3. Fall back to the *final* (post-redirect) URL path ---
+          # --- 3. Fall back to final URL ---
           if [ -z "$FILE_NAME" ]; then
             FILE_NAME=$(printf '%s\n' "$FINAL_URL" \
               | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
           fi
 
-          # --- 4. Fall back to the original URL path ---
+          # --- 4. Fall back to original URL ---
           if [ -z "$FILE_NAME" ]; then
             FILE_NAME=$(printf '%s\n' "$FILE_URL" \
               | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
@@ -85,13 +88,12 @@ jobs:
             exit 1
           fi
 
-          # Strip any path separators that snuck in via decoding
           FILE_NAME=$(basename "$FILE_NAME")
 
           echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
           echo "Resolved filename: $FILE_NAME"
 
-          # --- 5. Now download it ---
+          # --- 5. Download ---
           curl -L --fail --retry 3 --retry-delay 5 \
             -A "$UA" \
             -o "$FILE_NAME" \
@@ -106,12 +108,15 @@ jobs:
 
       - name: Extract archive (if applicable)
         id: extract
+        env:
+          FILE_NAME: ${{ steps.dl.outputs.file_name }}
+          MIME_TYPE: ${{ steps.dl.outputs.mime_type }}
+          CUSTOM_FOLDER: ${{ inputs.folder_name }}
         run: |
           set -euo pipefail
-          FILE_NAME="${{ steps.dl.outputs.file_name }}"
-          MIME_TYPE="${{ steps.dl.outputs.mime_type }}"
 
           IS_ARCHIVE=false
+
           case "$MIME_TYPE" in
             application/zip|application/x-zip-compressed|application/x-tar|application/gzip|application/x-gzip|application/x-bzip2|application/x-xz|application/x-7z-compressed|application/x-rar|application/x-compressed-tar|application/x-gtar)
               IS_ARCHIVE=true ;;
@@ -125,26 +130,66 @@ jobs:
           fi
 
           if [ "$IS_ARCHIVE" = "true" ]; then
-            FOLDER_NAME="${FILE_NAME%.*}"
-            case "${FILE_NAME,,}" in
-              *.tar.gz)  FOLDER_NAME="${FILE_NAME%.tar.gz}" ;;
-              *.tar.bz2) FOLDER_NAME="${FILE_NAME%.tar.bz2}" ;;
-              *.tar.xz)  FOLDER_NAME="${FILE_NAME%.tar.xz}" ;;
-            esac
+
+            # --- Determine destination folder ---
+            if [ -n "$CUSTOM_FOLDER" ]; then
+              FOLDER_NAME="$CUSTOM_FOLDER"
+
+              # Only allow a single directory name
+              if [[ "$FOLDER_NAME" == "." || "$FOLDER_NAME" == ".." || "$FOLDER_NAME" == */* || "$FOLDER_NAME" == *$'\n'* ]]; then
+                echo "::error::Invalid folder name. Use a single directory name."
+                exit 1
+              fi
+            else
+              FOLDER_NAME="${FILE_NAME%.*}"
+
+              case "${FILE_NAME,,}" in
+                *.tar.gz)  FOLDER_NAME="${FILE_NAME%.tar.gz}" ;;
+                *.tar.bz2) FOLDER_NAME="${FILE_NAME%.tar.bz2}" ;;
+                *.tar.xz)  FOLDER_NAME="${FILE_NAME%.tar.xz}" ;;
+              esac
+            fi
+
+            echo "Destination folder: $FOLDER_NAME"
             echo "folder_name=$FOLDER_NAME" >> "$GITHUB_OUTPUT"
             echo "is_archive=true" >> "$GITHUB_OUTPUT"
 
             mkdir -p "$FOLDER_NAME"
 
+            # --- Extract ---
             case "${FILE_NAME,,}" in
-              *.zip)               unzip -o "$FILE_NAME" -d "$FOLDER_NAME" ;;
-              *.tar.gz|*.tgz)      tar -xzf "$FILE_NAME" -C "$FOLDER_NAME" ;;
-              *.tar.bz2|*.tbz2)    tar -xjf "$FILE_NAME" -C "$FOLDER_NAME" ;;
-              *.tar.xz|*.txz)      tar -xJf "$FILE_NAME" -C "$FOLDER_NAME" ;;
-              *.tar)               tar -xf  "$FILE_NAME" -C "$FOLDER_NAME" ;;
-              *.gz)                gunzip -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.gz}")" ;;
-              *.bz2)               bunzip2 -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.bz2}")" ;;
-              *.xz)                unxz -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.xz}")" ;;
+              *.zip)
+                unzip -o "$FILE_NAME" -d "$FOLDER_NAME"
+                ;;
+
+              *.tar.gz|*.tgz)
+                tar -xzf "$FILE_NAME" -C "$FOLDER_NAME"
+                ;;
+
+              *.tar.bz2|*.tbz2)
+                tar -xjf "$FILE_NAME" -C "$FOLDER_NAME"
+                ;;
+
+              *.tar.xz|*.txz)
+                tar -xJf "$FILE_NAME" -C "$FOLDER_NAME"
+                ;;
+
+              *.tar)
+                tar -xf "$FILE_NAME" -C "$FOLDER_NAME"
+                ;;
+
+              *.gz)
+                gunzip -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.gz}")"
+                ;;
+
+              *.bz2)
+                bunzip2 -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.bz2}")"
+                ;;
+
+              *.xz)
+                unxz -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.xz}")"
+                ;;
+
               *.7z)
                 if command -v 7z >/dev/null 2>&1; then
                   7z x -o"$FOLDER_NAME" "$FILE_NAME"
@@ -156,6 +201,7 @@ jobs:
                   exit 0
                 fi
                 ;;
+
               *)
                 if ! unzip -o "$FILE_NAME" -d "$FOLDER_NAME"; then
                   echo "::warning::Could not extract; keeping file."
@@ -168,8 +214,10 @@ jobs:
             esac
 
             rm -f "$FILE_NAME"
+
             echo "=== Extracted contents ==="
             ls -la "$FOLDER_NAME"
+
           else
             echo "Not an archive; keeping file as-is."
             echo "is_archive=false" >> "$GITHUB_OUTPUT"
@@ -178,11 +226,12 @@ jobs:
           fi
 
       - name: Commit and push with Git LFS
+        env:
+          FILE_NAME: ${{ steps.dl.outputs.file_name }}
+          IS_ARCHIVE: ${{ steps.extract.outputs.is_archive }}
+          FOLDER_NAME: ${{ steps.extract.outputs.folder_name }}
         run: |
           set -euo pipefail
-          FILE_NAME="${{ steps.dl.outputs.file_name }}"
-          IS_ARCHIVE="${{ steps.extract.outputs.is_archive }}"
-          FOLDER_NAME="${{ steps.extract.outputs.folder_name }}"
 
           git lfs install
 
@@ -193,9 +242,10 @@ jobs:
             TARGET="$FILE_NAME"
             git lfs track "$TARGET"
           fi
+
           git add .gitattributes
 
-          git config user.name  "github-actions[bot]"
+          git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add -f "$TARGET"

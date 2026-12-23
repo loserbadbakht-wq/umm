@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      flatten_files:
+        description: 'Put all extracted files in the main folder (ignore folder structure)'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   download-and-push:
@@ -163,6 +168,7 @@ jobs:
           FILE_NAME: ${{ steps.dl.outputs.file_name }}
           MIME_TYPE: ${{ steps.dl.outputs.mime_type }}
           CUSTOM_FOLDER: ${{ inputs.folder_name }}
+          FLATTEN_FILES: ${{ inputs.flatten_files }}
         run: |
           set -euo pipefail
 
@@ -259,6 +265,34 @@ jobs:
                 exit 1
                 ;;
             esac
+
+            # --- Flatten extracted files if requested ---
+            if [ "$FLATTEN_FILES" = "true" ]; then
+              echo "=== Flattening archive contents ==="
+
+              # Move every nested regular file into the destination root.
+              while IFS= read -r -d '' SOURCE_FILE; do
+                BASENAME=$(basename "$SOURCE_FILE")
+                DESTINATION="$FOLDER_NAME/$BASENAME"
+
+                # Do not overwrite files with duplicate names.
+                if [ -e "$DESTINATION" ]; then
+                  echo "::error::Duplicate filename while flattening: $BASENAME"
+                  echo "Source: $SOURCE_FILE"
+                  echo "Destination already exists: $DESTINATION"
+                  exit 1
+                fi
+
+                echo "Moving: $SOURCE_FILE -> $DESTINATION"
+                mv -- "$SOURCE_FILE" "$DESTINATION"
+
+              done < <(find "$FOLDER_NAME" -mindepth 2 -type f -print0)
+
+              # Remove empty nested directories.
+              find "$FOLDER_NAME" -mindepth 1 -depth -type d -empty -delete
+
+              echo "=== Flattening completed ==="
+            fi
 
             rm -f "$FILE_NAME"
 

@@ -11,13 +11,21 @@ on:
         description: 'Direct file URL (archives are auto-extracted)'
         required: true
         type: string
+
       folder_name:
         description: 'Destination folder name (empty = archive filename)'
         required: false
         type: string
         default: ''
+
       flatten_files:
         description: 'Put all extracted files in the main folder (ignore folder structure)'
+        required: false
+        type: boolean
+        default: false
+
+      randomize_names:
+        description: 'Rename extracted files to random alphanumeric names (keep extensions)'
         required: false
         type: boolean
         default: false
@@ -169,6 +177,7 @@ jobs:
           MIME_TYPE: ${{ steps.dl.outputs.mime_type }}
           CUSTOM_FOLDER: ${{ inputs.folder_name }}
           FLATTEN_FILES: ${{ inputs.flatten_files }}
+          RANDOMIZE_NAMES: ${{ inputs.randomize_names }}
         run: |
           set -euo pipefail
 
@@ -270,16 +279,12 @@ jobs:
             if [ "$FLATTEN_FILES" = "true" ]; then
               echo "=== Flattening archive contents ==="
 
-              # Move every nested regular file into the destination root.
               while IFS= read -r -d '' SOURCE_FILE; do
                 BASENAME=$(basename "$SOURCE_FILE")
                 DESTINATION="$FOLDER_NAME/$BASENAME"
 
-                # Do not overwrite files with duplicate names.
                 if [ -e "$DESTINATION" ]; then
                   echo "::error::Duplicate filename while flattening: $BASENAME"
-                  echo "Source: $SOURCE_FILE"
-                  echo "Destination already exists: $DESTINATION"
                   exit 1
                 fi
 
@@ -292,6 +297,64 @@ jobs:
               find "$FOLDER_NAME" -mindepth 1 -depth -type d -empty -delete
 
               echo "=== Flattening completed ==="
+            fi
+
+            # --- Randomize extracted filenames if requested ---
+            if [ "$RANDOMIZE_NAMES" = "true" ]; then
+              echo "=== Randomizing filenames ==="
+
+              python3 - "$FOLDER_NAME" <<'PY'
+          import os
+          import sys
+          import secrets
+          import string
+
+          root = sys.argv[1]
+          alphabet = string.ascii_letters + string.digits
+          files = []
+
+          for current, dirs, names in os.walk(root):
+              for name in names:
+                  files.append(os.path.join(current, name))
+
+          # First rename to temporary names to avoid collisions.
+          pending = []
+
+          for path in files:
+              directory = os.path.dirname(path)
+              filename = os.path.basename(path)
+
+              # Preserve the extension.
+              extension = os.path.splitext(filename)[1]
+
+              while True:
+                  random_name = ''.join(
+                      secrets.choice(alphabet) for _ in range(12)
+                  ) + extension
+
+                  new_path = os.path.join(directory, random_name)
+
+                  if not os.path.exists(new_path):
+                      break
+
+              temp_path = os.path.join(
+                  directory,
+                  ".rename-" + secrets.token_hex(16)
+              )
+
+              os.rename(path, temp_path)
+              pending.append((temp_path, new_path))
+
+          for temp_path, new_path in pending:
+              os.rename(temp_path, new_path)
+              print(
+                  os.path.relpath(temp_path, root),
+                  "->",
+                  os.path.relpath(new_path, root)
+              )
+
+          print(f"Renamed {len(pending)} files.")
+          PY
             fi
 
             rm -f "$FILE_NAME"

@@ -1,0 +1,113 @@
+
+name: Extract Music Covers
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**/*.mp3'
+      - '**/*.flac'
+      - '**/*.m4a'
+      - '**/*.ogg'
+      - '**/*.opus'
+      - '**/*.wav'
+      - '**/*.aac'
+      - '**/*.wma'
+      - '**/*.alac'
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Extract missing covers
+        shell: bash
+        run: |
+          shopt -s globstar nullglob nocaseglob
+
+          MUSIC_EXTENSIONS=(
+            mp3 flac m4a ogg opus wav aac wma alac
+            aiff ape mp4 mka
+          )
+
+          CREATED=0
+          SKIPPED=0
+          NO_COVER=0
+
+          for ext in "${MUSIC_EXTENSIONS[@]}"; do
+            for music in **/*."$ext"; do
+
+              # Skip directories
+              [[ -f "$music" ]] || continue
+
+              # Create PNG path with exactly the same filename
+              cover="${music%.*}.png"
+
+              # Skip if cover already exists
+              if [[ -f "$cover" ]]; then
+                echo "SKIP: $cover already exists"
+                ((SKIPPED+=1))
+                continue
+              fi
+
+              echo "Checking: $music"
+
+              # Extract embedded artwork and convert to PNG
+              if ffmpeg \
+                -hide_banner \
+                -loglevel error \
+                -y \
+                -i "$music" \
+                -map 0:v:0 \
+                -frames:v 1 \
+                "$cover" 2>/dev/null; then
+
+                if [[ -s "$cover" ]]; then
+                  echo "CREATED: $cover"
+                  ((CREATED+=1))
+                else
+                  rm -f "$cover"
+                  echo "NO ARTWORK: $music"
+                  ((NO_COVER+=1))
+                fi
+              else
+                rm -f "$cover"
+                echo "NO ARTWORK: $music"
+                ((NO_COVER+=1))
+              fi
+
+            done
+          done
+
+          echo ""
+          echo "========== SUMMARY =========="
+          echo "Created: $CREATED"
+          echo "Skipped: $SKIPPED"
+          echo "Without artwork: $NO_COVER"
+
+      - name: Commit and push covers
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No new covers to commit."
+          else
+            git commit -m "Add missing music covers"
+            git push
+          fi

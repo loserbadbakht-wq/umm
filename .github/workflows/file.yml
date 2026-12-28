@@ -1,37 +1,35 @@
-
 name: Download and Push File
-
-permissions:
-  contents: write
 
 on:
   workflow_dispatch:
     inputs:
       file_url:
-        description: 'Direct file URL (archives are auto-extracted)'
+        description: Direct download URL
         required: true
         type: string
 
       folder_name:
-        description: 'Destination folder name (empty = archive filename)'
+        description: Custom folder name for extracted archives (leave empty to use archive filename)
         required: false
         type: string
-        default: ''
 
       flatten_files:
-        description: 'Put all extracted files in the main folder (ignore folder structure)'
+        description: Move all extracted files into the destination folder root
         required: false
-        type: boolean
         default: false
+        type: boolean
 
       randomize_names:
-        description: 'Rename extracted files to random alphanumeric names (keep extensions)'
+        description: Give extracted files random 12-character names while preserving extensions
         required: false
-        type: boolean
         default: false
+        type: boolean
+
+permissions:
+  contents: write
 
 jobs:
-  download-and-push:
+  download:
     runs-on: ubuntu-latest
 
     steps:
@@ -40,270 +38,321 @@ jobs:
         with:
           lfs: false
 
-      - name: Resolve filename and download
-        id: dl
+      - name: Download and extract file
+        id: download
+        shell: bash
         env:
           FILE_URL: ${{ inputs.file_url }}
-        run: |
-          set -euo pipefail
-
-          UA='Mozilla/5.0'
-          HEADERS=$(mktemp)
-
-          echo "=== URL ==="
-          echo "$FILE_URL"
-
-          # --- 1. Probe URL ---
-          FINAL_URL=$(curl --http1.1 -sSIL \
-            --connect-timeout 30 \
-            --retry 3 \
-            --retry-all-errors \
-            --retry-delay 5 \
-            -A "$UA" \
-            -D "$HEADERS" \
-            -o /dev/null \
-            -w '%{url_effective}' \
-            "$FILE_URL") || {
-              echo "::warning::URL probe failed. Using filename fallbacks."
-              FINAL_URL=""
-            }
-
-          echo "=== Final URL ==="
-          echo "$FINAL_URL"
-
-          echo "=== Response headers ==="
-          cat "$HEADERS" || true
-
-          # --- 2. Resolve filename from HTTP Content-Disposition ---
-          FILE_NAME=$(python3 - "$HEADERS" <<'PY'
-          import sys
-          from email.message import Message
-
-          filename = ""
-
-          with open(sys.argv[1], encoding="latin-1") as f:
-              headers = f.read().replace("\r\n", "\n").splitlines()
-
-          for line in headers:
-              if line.lower().startswith("content-disposition:"):
-                  value = line.split(":", 1)[1].strip()
-                  msg = Message()
-                  msg["Content-Disposition"] = value
-
-                  name = msg.get_filename()
-                  if name:
-                      filename = name
-
-          print(filename)
-          PY
-          )
-
-          # --- 3. Resolve filename from signed URL parameters ---
-          if [ -z "$FILE_NAME" ]; then
-            FILE_NAME=$(python3 - "$FILE_URL" <<'PY'
-          import sys
-          from urllib.parse import urlsplit, parse_qs
-          from email.message import Message
-
-          url = urlsplit(sys.argv[1])
-          params = parse_qs(url.query)
-
-          cd = params.get("response-content-disposition", [""])[0]
-
-          msg = Message()
-          msg["Content-Disposition"] = cd
-
-          filename = msg.get_filename()
-
-          if filename:
-              print(filename)
-          PY
-            )
-          fi
-
-          # --- 4. Final URL fallback ---
-          if [ -z "$FILE_NAME" ]; then
-            FILE_NAME=$(printf '%s\n' "$FINAL_URL" \
-              | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
-          fi
-
-          # --- 5. Original URL fallback ---
-          if [ -z "$FILE_NAME" ]; then
-            FILE_NAME=$(printf '%s\n' "$FILE_URL" \
-              | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
-          fi
-
-          if [ -z "$FILE_NAME" ]; then
-            echo "::error::Could not determine filename."
-            exit 1
-          fi
-
-          FILE_NAME=$(basename "$FILE_NAME")
-
-          echo "Resolved filename: $FILE_NAME"
-          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
-
-          # --- 6. Download ---
-          echo "=== Starting download ==="
-
-          curl --http1.1 -fL \
-            --retry 5 \
-            --retry-all-errors \
-            --retry-delay 5 \
-            --connect-timeout 30 \
-            --max-time 0 \
-            --show-error \
-            --verbose \
-            -A "$UA" \
-            -o "$FILE_NAME" \
-            "$FILE_URL"
-
-          echo "=== Download completed ==="
-
-          ls -lh "$FILE_NAME"
-          file "$FILE_NAME"
-
-          MIME_TYPE=$(file --mime-type -b "$FILE_NAME")
-
-          echo "mime_type=$MIME_TYPE" >> "$GITHUB_OUTPUT"
-          echo "Detected MIME type: $MIME_TYPE"
-
-          rm -f "$HEADERS"
-
-      - name: Extract archive (if applicable)
-        id: extract
-        env:
-          FILE_NAME: ${{ steps.dl.outputs.file_name }}
-          MIME_TYPE: ${{ steps.dl.outputs.mime_type }}
           CUSTOM_FOLDER: ${{ inputs.folder_name }}
           FLATTEN_FILES: ${{ inputs.flatten_files }}
           RANDOMIZE_NAMES: ${{ inputs.randomize_names }}
         run: |
           set -euo pipefail
 
-          IS_ARCHIVE=false
+          HEADERS=$(mktemp)
 
-          # --- Detect archive by MIME ---
-          case "$MIME_TYPE" in
-            application/zip|application/x-zip-compressed|application/x-tar|application/gzip|application/x-gzip|application/x-bzip2|application/x-xz|application/x-7z-compressed|application/x-rar|application/x-compressed-tar|application/x-gtar)
-              IS_ARCHIVE=true ;;
+          echo "Checking download URL..."
+
+          FINAL_URL=$(curl --http1.1 -sSIL \
+            --max-redirs 10 \
+            -D "$HEADERS" \
+            -o /dev/null \
+            -w '%{url_effective}' \
+            "$FILE_URL" || true)
+
+          echo "Final URL resolved."
+
+          FILE_NAME=""
+
+          # --- 1. Resolve filename from Content-Disposition headers ---
+          FILE_NAME=$(python3 - "$HEADERS" <<'PY'
+          import sys
+          from email.message import Message
+
+          filename = ""
+
+          with open(sys.argv[1], "r", errors="replace") as f:
+              headers = f.read()
+
+          for block in headers.split("\r\n\r\n"):
+              for line in block.splitlines():
+                  if line.lower().startswith("content-disposition:"):
+                      msg = Message()
+                      msg["Content-Disposition"] = line.split(":", 1)[1].strip()
+                      filename = msg.get_filename() or ""
+                      if filename:
+                          break
+              if filename:
+                  break
+
+          print(filename)
+          PY
+          )
+
+          # --- 2. Resolve filename from original URL query parameters ---
+          if [ -z "$FILE_NAME" ]; then
+            FILE_NAME=$(python3 - "$FILE_URL" <<'PY'
+          import sys
+          from urllib.parse import urlsplit, parse_qs
+          from email.message import Message
+
+          params = parse_qs(urlsplit(sys.argv[1]).query)
+          cd = params.get("response-content-disposition", [""])[0]
+
+          if cd:
+              msg = Message()
+              msg["Content-Disposition"] = cd
+              print(msg.get_filename() or "")
+          PY
+          )
+          fi
+
+          # --- 3. Resolve filename from original or redirected URL parameters ---
+          if [ -z "$FILE_NAME" ]; then
+            FILE_NAME=$(python3 - "$FILE_URL" "$FINAL_URL" <<'PY'
+          import sys
+          from urllib.parse import urlsplit, parse_qs
+          from email.message import Message
+
+          for url_string in sys.argv[1:]:
+              if not url_string:
+                  continue
+
+              params = parse_qs(urlsplit(url_string).query)
+              cd = params.get("response-content-disposition", [""])[0]
+
+              if cd:
+                  msg = Message()
+                  msg["Content-Disposition"] = cd
+                  filename = msg.get_filename()
+
+                  if filename:
+                      print(filename)
+                      break
+          PY
+          )
+          fi
+
+          # --- 4. Final URL path fallback ---
+          if [ -z "$FILE_NAME" ]; then
+            FILE_NAME=$(printf '%s\n' "$FINAL_URL" \
+              | sed 's/[?#].*$//' | awk -F'/' '{print $NF}')
+          fi
+
+          # --- 5. Original URL path fallback ---
+          if [ -z "$FILE_NAME" ]; then
+            FILE_NAME=$(python3 - "$FILE_URL" <<'PY'
+          import sys
+          from urllib.parse import urlsplit, unquote
+
+          print(unquote(urlsplit(sys.argv[1]).path.rsplit("/", 1)[-1]))
+          PY
+          )
+          fi
+
+          FILE_NAME=$(basename "$FILE_NAME")
+
+          if [ -z "$FILE_NAME" ] || [ "$FILE_NAME" = "." ]; then
+            echo "Could not determine downloaded filename."
+            exit 1
+          fi
+
+          echo "Detected filename: $FILE_NAME"
+
+          echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+
+          # --- Download ---
+          echo "Downloading file..."
+
+          curl --http1.1 \
+            --fail \
+            --location \
+            --retry 5 \
+            --retry-all-errors \
+            --connect-timeout 30 \
+            --verbose \
+            "$FILE_URL" \
+            -o "$FILE_NAME"
+
+          rm -f "$HEADERS"
+
+          MIME_TYPE=$(file --brief --mime-type "$FILE_NAME")
+
+          echo "Downloaded file: $FILE_NAME"
+          echo "MIME type: $MIME_TYPE"
+
+          # --- Detect archive type ---
+          ARCHIVE_TYPE=""
+
+          case "$FILE_NAME" in
+            *.zip|*.ZIP)
+              ARCHIVE_TYPE="zip"
+              ;;
+            *.tar)
+              ARCHIVE_TYPE="tar"
+              ;;
+            *.tar.gz|*.tgz)
+              ARCHIVE_TYPE="tar.gz"
+              ;;
+            *.tar.bz2|*.tbz2)
+              ARCHIVE_TYPE="tar.bz2"
+              ;;
+            *.tar.xz|*.txz)
+              ARCHIVE_TYPE="tar.xz"
+              ;;
+            *.gz)
+              ARCHIVE_TYPE="gz"
+              ;;
+            *.bz2)
+              ARCHIVE_TYPE="bz2"
+              ;;
+            *.xz)
+              ARCHIVE_TYPE="xz"
+              ;;
+            *.7z|*.7Z)
+              ARCHIVE_TYPE="7z"
+              ;;
+            *.rar|*.RAR)
+              ARCHIVE_TYPE="rar"
+              ;;
           esac
 
-          # --- Detect archive by extension ---
-          if [ "$IS_ARCHIVE" = "false" ]; then
-            case "${FILE_NAME,,}" in
-              *.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.gz|*.bz2|*.xz|*.7z|*.rar)
-                IS_ARCHIVE=true ;;
+          # MIME type fallback
+          if [ -z "$ARCHIVE_TYPE" ]; then
+            case "$MIME_TYPE" in
+              application/zip)
+                ARCHIVE_TYPE="zip"
+                ;;
+              application/x-tar)
+                ARCHIVE_TYPE="tar"
+                ;;
+              application/gzip|application/x-gzip)
+                ARCHIVE_TYPE="gz"
+                ;;
+              application/x-bzip2)
+                ARCHIVE_TYPE="bz2"
+                ;;
+              application/x-xz)
+                ARCHIVE_TYPE="xz"
+                ;;
+              application/x-7z-compressed)
+                ARCHIVE_TYPE="7z"
+                ;;
+              application/vnd.rar|application/x-rar-compressed)
+                ARCHIVE_TYPE="rar"
+                ;;
             esac
           fi
 
-          if [ "$IS_ARCHIVE" = "true" ]; then
+          # --- Extract archive ---
+          if [ -n "$ARCHIVE_TYPE" ]; then
+            echo "Archive detected: $ARCHIVE_TYPE"
 
-            # --- Determine destination folder ---
             if [ -n "$CUSTOM_FOLDER" ]; then
-              FOLDER_NAME="$CUSTOM_FOLDER"
-
-              if [[ "$FOLDER_NAME" == "." || "$FOLDER_NAME" == ".." || "$FOLDER_NAME" == */* || "$FOLDER_NAME" == *$'\n'* ]]; then
-                echo "::error::Invalid folder name. Use a single directory name."
-                exit 1
-              fi
+              DEST_FOLDER="$CUSTOM_FOLDER"
             else
-              FOLDER_NAME="${FILE_NAME%.*}"
-
-              case "${FILE_NAME,,}" in
-                *.tar.gz)  FOLDER_NAME="${FILE_NAME%.tar.gz}" ;;
-                *.tar.bz2) FOLDER_NAME="${FILE_NAME%.tar.bz2}" ;;
-                *.tar.xz)  FOLDER_NAME="${FILE_NAME%.tar.xz}" ;;
+              case "$FILE_NAME" in
+                *.tar.gz) DEST_FOLDER="${FILE_NAME%.tar.gz}" ;;
+                *.tar.bz2) DEST_FOLDER="${FILE_NAME%.tar.bz2}" ;;
+                *.tar.xz) DEST_FOLDER="${FILE_NAME%.tar.xz}" ;;
+                *) DEST_FOLDER="${FILE_NAME%.*}" ;;
               esac
             fi
 
-            echo "Destination folder: $FOLDER_NAME"
+            if [ -z "$DEST_FOLDER" ] || \
+               [ "$DEST_FOLDER" = "." ] || \
+               [ "$DEST_FOLDER" = ".." ] || \
+               [[ "$DEST_FOLDER" == */* ]] || \
+               [[ "$DEST_FOLDER" == *$'\n'* ]]; then
+              echo "Invalid destination folder name: $DEST_FOLDER"
+              exit 1
+            fi
 
-            echo "folder_name=$FOLDER_NAME" >> "$GITHUB_OUTPUT"
-            echo "is_archive=true" >> "$GITHUB_OUTPUT"
+            mkdir -p "$DEST_FOLDER"
 
-            mkdir -p "$FOLDER_NAME"
-
-            # --- Extract archive ---
-            case "${FILE_NAME,,}" in
-              *.zip)
-                unzip -o "$FILE_NAME" -d "$FOLDER_NAME"
+            case "$ARCHIVE_TYPE" in
+              zip)
+                unzip -q "$FILE_NAME" -d "$DEST_FOLDER"
                 ;;
-
-              *.tar.gz|*.tgz)
-                tar -xzf "$FILE_NAME" -C "$FOLDER_NAME"
+              tar)
+                tar -xf "$FILE_NAME" -C "$DEST_FOLDER"
                 ;;
-
-              *.tar.bz2|*.tbz2)
-                tar -xjf "$FILE_NAME" -C "$FOLDER_NAME"
+              tar.gz)
+                tar -xzf "$FILE_NAME" -C "$DEST_FOLDER"
                 ;;
-
-              *.tar.xz|*.txz)
-                tar -xJf "$FILE_NAME" -C "$FOLDER_NAME"
+              tar.bz2)
+                tar -xjf "$FILE_NAME" -C "$DEST_FOLDER"
                 ;;
-
-              *.tar)
-                tar -xf "$FILE_NAME" -C "$FOLDER_NAME"
+              tar.xz)
+                tar -xJf "$FILE_NAME" -C "$DEST_FOLDER"
                 ;;
-
-              *.gz)
-                gunzip -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.gz}")"
+              gz)
+                OUT_NAME="${FILE_NAME%.gz}"
+                gzip -dc "$FILE_NAME" > "$DEST_FOLDER/$OUT_NAME"
                 ;;
-
-              *.bz2)
-                bunzip2 -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.bz2}")"
+              bz2)
+                OUT_NAME="${FILE_NAME%.bz2}"
+                bzip2 -dc "$FILE_NAME" > "$DEST_FOLDER/$OUT_NAME"
                 ;;
-
-              *.xz)
-                unxz -c "$FILE_NAME" > "$FOLDER_NAME/$(basename "${FILE_NAME%.xz}")"
+              xz)
+                OUT_NAME="${FILE_NAME%.xz}"
+                xz -dc "$FILE_NAME" > "$DEST_FOLDER/$OUT_NAME"
                 ;;
-
-              *.7z)
-                if command -v 7z >/dev/null 2>&1; then
-                  7z x -o"$FOLDER_NAME" "$FILE_NAME"
-                elif command -v 7zz >/dev/null 2>&1; then
-                  7zz x -o"$FOLDER_NAME" "$FILE_NAME"
-                else
-                  echo "::error::7z extraction utility is not installed."
-                  exit 1
-                fi
+              7z)
+                7z x "$FILE_NAME" "-o$DEST_FOLDER" -y
                 ;;
-
+              rar)
+                echo "RAR extraction is not supported by this workflow."
+                exit 1
+                ;;
               *)
-                echo "::error::Unsupported archive format: $FILE_NAME"
+                echo "Unsupported archive format: $ARCHIVE_TYPE"
                 exit 1
                 ;;
             esac
 
-            # --- Flatten extracted files if requested ---
+            # --- Flatten extracted files ---
             if [ "$FLATTEN_FILES" = "true" ]; then
-              echo "=== Flattening archive contents ==="
+              echo "Flattening extracted files..."
 
-              while IFS= read -r -d '' SOURCE_FILE; do
-                BASENAME=$(basename "$SOURCE_FILE")
-                DESTINATION="$FOLDER_NAME/$BASENAME"
+              python3 - "$DEST_FOLDER" <<'PY'
+          import os
+          import sys
+          import shutil
 
-                if [ -e "$DESTINATION" ]; then
-                  echo "::error::Duplicate filename while flattening: $BASENAME"
-                  exit 1
-                fi
+          root = sys.argv[1]
+          files = []
 
-                echo "Moving: $SOURCE_FILE -> $DESTINATION"
-                mv -- "$SOURCE_FILE" "$DESTINATION"
+          for current, dirs, filenames in os.walk(root):
+              for filename in filenames:
+                  source = os.path.join(current, filename)
 
-              done < <(find "$FOLDER_NAME" -mindepth 2 -type f -print0)
+                  if os.path.isfile(source) and current != root:
+                      files.append(source)
 
-              # Remove empty nested directories.
-              find "$FOLDER_NAME" -mindepth 1 -depth -type d -empty -delete
+          basenames = [os.path.basename(path) for path in files]
 
-              echo "=== Flattening completed ==="
+          if len(basenames) != len(set(basenames)):
+              raise SystemExit("Duplicate filenames found while flattening. Aborting to avoid overwriting files.")
+
+          for source in files:
+              destination = os.path.join(root, os.path.basename(source))
+              shutil.move(source, destination)
+
+          for current, dirs, filenames in os.walk(root, topdown=False):
+              if current != root:
+                  try:
+                      os.rmdir(current)
+                  except OSError:
+                      pass
+          PY
             fi
 
-            # --- Randomize extracted filenames if requested ---
+            # --- Randomize extracted filenames ---
             if [ "$RANDOMIZE_NAMES" = "true" ]; then
-              echo "=== Randomizing filenames ==="
+              echo "Randomizing extracted filenames..."
 
-              python3 - "$FOLDER_NAME" <<'PY'
+              python3 - "$DEST_FOLDER" <<'PY'
           import os
           import sys
           import secrets
@@ -313,132 +362,115 @@ jobs:
           alphabet = string.ascii_letters + string.digits
           files = []
 
-          for current, dirs, names in os.walk(root):
-              for name in names:
-                  files.append(os.path.join(current, name))
+          for current, dirs, filenames in os.walk(root):
+              for filename in filenames:
+                  path = os.path.join(current, filename)
+                  if os.path.isfile(path):
+                      files.append(path)
 
-          # First rename to temporary names to avoid collisions.
-          pending = []
+          # Generate unique temporary and final names first.
+          used = set()
+          renames = []
 
-          for path in files:
-              directory = os.path.dirname(path)
-              filename = os.path.basename(path)
-
-              # Preserve the extension.
-              extension = os.path.splitext(filename)[1]
+          for source in files:
+              extension = os.path.splitext(source)[1]
 
               while True:
-                  random_name = ''.join(
-                      secrets.choice(alphabet) for _ in range(12)
-                  ) + extension
+                  random_name = ''.join(secrets.choice(alphabet) for _ in range(12))
+                  final_path = os.path.join(os.path.dirname(source), random_name + extension)
 
-                  new_path = os.path.join(directory, random_name)
-
-                  if not os.path.exists(new_path):
+                  if final_path not in used and not os.path.exists(final_path):
+                      used.add(final_path)
                       break
 
-              temp_path = os.path.join(
-                  directory,
-                  ".rename-" + secrets.token_hex(16)
+              temp_path = source + ".randomize-temp-" + ''.join(
+                  secrets.choice(alphabet) for _ in range(12)
               )
 
-              os.rename(path, temp_path)
-              pending.append((temp_path, new_path))
+              renames.append((source, temp_path, final_path))
 
-          for temp_path, new_path in pending:
-              os.rename(temp_path, new_path)
-              print(
-                  os.path.relpath(temp_path, root),
-                  "->",
-                  os.path.relpath(new_path, root)
-              )
+          # Two-phase rename avoids collisions with existing filenames.
+          for source, temp_path, final_path in renames:
+              os.rename(source, temp_path)
 
-          print(f"Renamed {len(pending)} files.")
+          for source, temp_path, final_path in renames:
+              os.rename(temp_path, final_path)
+
+          print(f"Renamed {len(renames)} files.")
           PY
             fi
 
             rm -f "$FILE_NAME"
 
-            echo "=== Extracted contents ==="
-            find "$FOLDER_NAME" -maxdepth 3 -print | head -100
+            echo "is_archive=true" >> "$GITHUB_OUTPUT"
+            echo "folder_name=$DEST_FOLDER" >> "$GITHUB_OUTPUT"
+
+            echo "Extraction completed: $DEST_FOLDER"
 
           else
-            echo "Not an archive; keeping file as-is."
-
             echo "is_archive=false" >> "$GITHUB_OUTPUT"
             echo "folder_name=" >> "$GITHUB_OUTPUT"
 
-            ls -lh "$FILE_NAME"
+            echo "Downloaded file is not a recognized archive."
           fi
 
-      - name: Commit and push
-        env:
-          FILE_NAME: ${{ steps.dl.outputs.file_name }}
-          IS_ARCHIVE: ${{ steps.extract.outputs.is_archive }}
-          FOLDER_NAME: ${{ steps.extract.outputs.folder_name }}
+      - name: Install Git LFS if needed
+        shell: bash
         run: |
           set -euo pipefail
 
-          # GitHub regular Git file size limit: 100 MiB
-          THRESHOLD=104857600
-          HAS_LFS=false
+          TARGET="${{ steps.download.outputs.is_archive == 'true' && steps.download.outputs.folder_name || steps.download.outputs.file_name }}"
 
-          # --- Determine target ---
-          if [ "$IS_ARCHIVE" = "true" ]; then
-            TARGET="$FOLDER_NAME"
-          else
-            TARGET="$FILE_NAME"
-          fi
+          LARGE_FILES=()
 
-          echo "=== Checking files for LFS ==="
-
-          # --- Check individual files ---
           if [ -d "$TARGET" ]; then
-
             while IFS= read -r -d '' file; do
-              SIZE=$(stat -c %s "$file")
+              SIZE=$(stat -c%s "$file")
 
-              if [ "$SIZE" -gt "$THRESHOLD" ]; then
-                echo "Large file: $file ($SIZE bytes)"
-                git lfs track -- "$file"
-                HAS_LFS=true
+              if [ "$SIZE" -gt 104857600 ]; then
+                LARGE_FILES+=("$file")
               fi
-
             done < <(find "$TARGET" -type f -print0)
-
           elif [ -f "$TARGET" ]; then
+            SIZE=$(stat -c%s "$TARGET")
 
-            SIZE=$(stat -c %s "$TARGET")
-
-            if [ "$SIZE" -gt "$THRESHOLD" ]; then
-              echo "Large file: $TARGET ($SIZE bytes)"
-              git lfs track -- "$TARGET"
-              HAS_LFS=true
+            if [ "$SIZE" -gt 104857600 ]; then
+              LARGE_FILES+=("$TARGET")
             fi
-
           fi
 
-          # --- Install LFS only when needed ---
-          if [ "$HAS_LFS" = "true" ]; then
-            echo "Large files found. Using Git LFS."
+          if [ "${#LARGE_FILES[@]}" -gt 0 ]; then
+            echo "Large files detected. Installing Git LFS..."
+
             git lfs install
+
+            for file in "${LARGE_FILES[@]}"; do
+              echo "Tracking with Git LFS: $file"
+              git lfs track -- "$file"
+            done
+
             git add .gitattributes
           else
-            echo "No files larger than 100 MiB. Using regular Git."
+            echo "No files larger than 100 MiB. Git LFS is not needed."
           fi
 
-          # --- Git configuration ---
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Commit and push
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          # --- Stage files ---
+          TARGET="${{ steps.download.outputs.is_archive == 'true' && steps.download.outputs.folder_name || steps.download.outputs.file_name }}"
+
           git add -f "$TARGET"
 
-          # --- Commit and push ---
           if git diff --cached --quiet; then
-            echo "Nothing to commit"
+            echo "No changes to commit."
             exit 0
           fi
 
-          git commit -m "Add ${TARGET}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git commit -m "Add downloaded file"
+
           git push
